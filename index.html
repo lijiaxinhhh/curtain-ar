@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Transparent Physical Curtain</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#000;touch-action:none;user-select:none;-webkit-user-select:none}
+#startMask{position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.85);display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:1000;color:#fff;font-family:'Segoe UI',system-ui,sans-serif}
+#startMask h1{font-size:28px;margin-bottom:12px;font-weight:300;letter-spacing:2px}
+#startMask p{font-size:14px;color:rgba(255,255,255,0.6);margin-bottom:30px;max-width:400px;text-align:center;line-height:1.6}
+#startBtn{padding:14px 48px;font-size:16px;border:1px solid rgba(255,255,255,0.3);background:rgba(255,255,255,0.08);color:#fff;border-radius:30px;cursor:pointer;transition:all 0.3s;letter-spacing:1px;backdrop-filter:blur(10px)}
+#startBtn:hover{background:rgba(255,255,255,0.2);border-color:rgba(255,255,255,0.6)}
+canvas{display:block}
+#uiPanel{position:fixed;bottom:20px;right:20px;display:flex;flex-direction:column;gap:10px;z-index:100;transition:opacity 0.4s}
+#uiPanel.hidden{opacity:0;pointer-events:none}
+.ui-btn{width:44px;height:44px;border-radius:50%;border:1px solid rgba(255,255,255,0.25);background:rgba(0,0,0,0.45);backdrop-filter:blur(12px);color:#fff;font-size:18px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all 0.25s}
+.ui-btn:hover{background:rgba(255,255,255,0.2)}
+#eyeToggle{position:fixed;top:20px;right:20px;z-index:100}
+#zoomSlider{position:fixed;bottom:20px;right:80px;width:120px;z-index:100;transition:opacity 0.4s}
+#zoomSlider.hidden{opacity:0;pointer-events:none}
+input[type="range"]{-webkit-appearance:none;background:rgba(255,255,255,0.15);height:4px;border-radius:2px;outline:none}
+input[type="range"]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;border-radius:50%;background:#fff;cursor:pointer}
+#uploadInput{display:none}
+#statusText{position:fixed;top:20px;left:20px;color:rgba(255,255,255,0.5);font-size:12px;font-family:monospace;z-index:50;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="startMask">
+  <h1>🪟 Transparent Curtain</h1>
+  <p>Pinch your thumb and index finger to grab the invisible curtain and swing it to reveal hidden content behind it.</p>
+  <button id="startBtn">Start Experience</button>
+</div>
+<canvas id="mainCanvas"></canvas>
+<div id="statusText"></div>
+<div id="eyeToggle"><button class="ui-btn" id="eyeBtn" title="Toggle UI">👁</button></div>
+<div id="uiPanel">
+  <button class="ui-btn" id="uploadBtn" title="Upload Media">📁</button>
+  <button class="ui-btn" id="flipBtn" title="Flip Camera">🔄</button>
+</div>
+<input type="range" id="zoomSlider" min="0.5" max="2" step="0.05" value="1">
+<input type="file" id="uploadInput" accept="image/*,video/*">
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.min.js"></script>
+<script>
+(function(){
+'use strict';
+
+// ─── Config ───
+const COLS = 38, ROWS = 35;
+const FRICTION = 0.94, GRAVITY = 0.08;
+const ITERATIONS = 12, STIFFNESS = 0.4;
+const PINCH_PRESS = 0.05, PINCH_RELEASE = 0.08;
+const GRAB_RADIUS = 150, TRACK_RADIUS = 200;
+const FLY_UP_VY = -15, FALL_DOWN_VY = 15;
+const FLY_TARGET_Y_OFFSET = 85, FLY_RESTORE = 0.02, FALL_RESTORE = 0.0011;
+
+// ─── State ───
+let canvas, ctx;
+let W, H;
+let started = false;
+let uiVisible = true;
+let cameraVideo, cameraStream, handsModule, cameraObj;
+let facingMode = 'user';
+let uploadedMedia = null; // { type, element }
+let zoomLevel = 1;
+
+// Cloth
+let points = [], constraints = [];
+let clothW, clothH, clothX0, clothY0;
+let origPositions = [];
+
+// Gesture
+let handPositions = []; // [{id, x, y, pinching, prevPinching, vy}]
+let grabPoints = []; // [{pointIdx, offsetX, offsetY}]
+
+// Animation
+let windOffset = 0;
+let flyState = 'none'; // none, flyup, falldown
+let flyTargetY = 0;
+let flyRestoreForce = 0;
+
+// ─── Elements ───
+const startMask = document.getElementById('startMask');
+const startBtn = document.getElementById('startBtn');
+const mainCanvas = document.getElementById('mainCanvas');
+const statusText = document.getElementById('statusText');
+const uiPanel = document.getElementById('uiPanel');
+const zoomSlider = document.getElementById('zoomSlider');
+const uploadBtn = document.getElementById('uploadBtn');
+const flipBtn = document.getElementById('flipBtn');
+const eyeBtn = document.getElementById('eyeBtn');
+const uploadInput = document.getElementById('uploadInput');
+
+// ─── Init ───
+startBtn.addEventListener('click', startApp);
+uploadBtn.addEventListener('click', () => uploadInput.click());
+uploadInput.addEventListener('change', handleUpload);
+flipBtn.addEventListener('click', flipCamera);
+eyeBtn.addEventListener('click', toggleUI);
+zoomSlider.addEventListener('input', e => { zoomLevel = parseFloat(e.target.value); });
+
+function toggleUI() {
+  uiVisible = !uiVisible;
+  uiPanel.classList.toggle('hidden', !uiVisible);
+  zoomSlider.classList.toggle('hidden', !uiVisible);
+}
+
+async function startApp() {
+  startMask.style.display = 'none';
+  started = true;
+  canvas = mainCanvas;
+  ctx = canvas.getContext('2d');
+  resizeCanvas();
+  window.addEventListener('resize', resizeCanvas);
+
+  // Mouse/touch fallback
+  canvas.addEventListener('mousedown', onMouseDown);
+  canvas.addEventListener('mousemove', onMouseMove);
+  canvas.addEventListener('mouseup', onMouseUp);
+  canvas.addEventListener('touchstart', onTouchStart, {passive:false});
+  canvas.addEventListener('touchmove', onTouchMove, {passive:false});
+  canvas.addEventListener('touchend', onTouchEnd, {passive:false});
+
+  await initCamera();
+  await initMediaPipeHands();
+  requestAnimationFrame(loop);
+}
+
+function resizeCanvas() {
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W;
+  canvas.height = H;
+  buildCloth();
+}
+
+// ─── Camera ───
+async function initCamera() {
+  cameraVideo = document.createElement('video');
+  cameraVideo.setAttribute('playsinline', '');
+  cameraVideo.setAttribute('autoplay', '');
+  await startCameraStream();
+}
+
+async function startCameraStream() {
+  if (cameraStream) {
+    cameraStream.getTracks().forEach(t => t.stop());
+  }
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode, width: {ideal:1280}, height: {ideal:720} },
+      audio: false
+    });
+    cameraVideo.srcObject = cameraStream;
+    await cameraVideo.play();
+  } catch(e) {
+    console.warn('Camera error:', e);
+    statusText.textContent = 'Camera not available — use mouse/touch';
+  }
+}
+
+async function flipCamera() {
+  facingMode = facingMode === 'user' ? 'environment' : 'user';
+  await startCameraStream();
+}
+
+// ─── MediaPipe Hands ───
+async function initMediaPipeHands() {
+  try {
+    const hands = new Hands({
+      locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`
+    });
+    hands.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.5
+    });
+    hands.onResults(onHandResults);
+    handsModule = hands;
+
+    const cam = new Camera(cameraVideo, {
+      onFrame: async () => {
+        if (handsModule) await handsModule.send({image: cameraVideo});
+      },
+      width: 640,
+      height: 480
+    });
+    cam.start();
+    cameraObj = cam;
+  } catch(e) {
+    console.warn('MediaPipe init error:', e);
+    statusText.textContent = 'Hand tracking unavailable — use mouse/touch';
+  }
+}
+
+function onHandResults(results) {
+  if (!results.multiHandLandmarks) return;
+  const newHands = [];
+  for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+    const lm = results.multiHandLandmarks[i];
+    const thumb = lm[4], index = lm[8];
+    const dx = thumb.x - index.x, dy = thumb.y - index.y;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+    const midX = (thumb.x + index.x) / 2;
+    const midY = (thumb.y + index.y) / 2;
+    // Mirror X, map to canvas
+    const cx = (1 - midX) * W;
+    const cy = midY * H;
+    const pinching = dist < PINCH_PRESS;
+    newHands.push({ x: cx, y: cy, dist, pinching });
+  }
+  // Match to existing tracked hands
+  const matched = new Set();
+  for (const nh of newHands) {
+    let bestIdx = -1, bestD = TRACK_RADIUS;
+    for (let i = 0; i < handPositions.length; i++) {
+      if (matched.has(i)) continue;
+      const d = Math.hypot(nh.x - handPositions[i].x, nh.y - handPositions[i].y);
+      if (d < bestD) { bestD = d; bestIdx = i; }
+    }
+    if (bestIdx >= 0) {
+      matched.add(bestIdx);
+      const hp = handPositions[bestIdx];
+      hp.prevX = hp.x; hp.prevY = hp.y;
+      hp.vy = nh.y - hp.y;
+      hp.x = nh.x; hp.y = nh.y;
+      hp.prevPinching = hp.pinching;
+      // Hysteresis
+      if (hp.pinching) {
+        hp.pinching = nh.dist < PINCH_RELEASE;
+      } else {
+        hp.pinching = nh.dist < PINCH_PRESS;
+      }
+    } else {
+      handPositions.push({
+        id: Date.now() + Math.random(),
+        x: nh.x, y: nh.y, prevX: nh.x, prevY: nh.y,
+        pinching: nh.pinching, prevPinching: false, vy: 0
+      });
+    }
+  }
+  // Remove stale
+  handPositions = handPositions.filter((_, i) => matched.has(i) || i < newHands.length);
+}
+
+// ─── Mouse/Touch Fallback ───
+let mouseDown = false;
+let mouseX = 0, mouseY = 0, mouseVY = 0, prevMouseY = 0;
+
+function onMouseDown(e) {
+  mouseDown = true;
+  mouseX = e.clientX; mouseY = e.clientY;
+  prevMouseY = mouseY;
+}
+function onMouseMove(e) {
+  if (!mouseDown) return;
+  prevMouseY = mouseY;
+  mouseX = e.clientX; mouseY = e.clientY;
+  mouseVY = mouseY - prevMouseY;
+}
+function onMouseUp() {
+  mouseDown = false;
+}
+
+function onTouchStart(e) {
+  e.preventDefault();
+  const t = e.touches[0];
+  mouseDown = true;
+  mouseX = t.clientX; mouseY = t.clientY;
+  prevMouseY = mouseY;
+}
+function onTouchMove(e) {
+  e.preventDefault();
+  if (!mouseDown) return;
+  const t = e.touches[0];
+  prevMouseY = mouseY;
+  mouseX = t.clientX; mouseY = t.clientY;
+  mouseVY = mouseY - prevMouseY;
+}
+function onTouchEnd(e) {
+  e.preventDefault();
+  mouseDown = false;
+}
+
+// ─── Upload ───
+function handleUpload(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  if (file.type.startsWith('video/')) {
+    const vid = document.createElement('video');
+    vid.src = url; vid.loop = true; vid.muted = true; vid.playsInline = true;
+    vid.play();
+    uploadedMedia = { type: 'video', element: vid };
+  } else {
+    const img = new Image();
+    img.onload = () => { uploadedMedia = { type: 'image', element: img }; };
+    img.src = url;
+  }
+  flyState = 'none';
+  buildCloth();
+}
+
+// ─── Cloth Physics ───
+function buildCloth() {
+  points = []; constraints = []; origPositions = [];
+
+  // Determine cloth size based on media aspect ratio
+  let aspect = 16/9;
+  if (uploadedMedia && uploadedMedia.element.videoWidth) {
+    aspect = uploadedMedia.element.videoWidth / uploadedMedia.element.videoHeight;
+  } else if (uploadedMedia && uploadedMedia.element.naturalWidth) {
+    aspect = uploadedMedia.element.naturalWidth / uploadedMedia.element.naturalHeight;
+  }
+  const maxW = W * 0.85, maxH = H * 0.55;
+  clothW = maxW;
+  clothH = clothW / aspect;
+  if (clothH > maxH) { clothH = maxH; clothW = clothH * aspect; }
+  clothX0 = (W - clothW) / 2;
+  clothY0 = (H - clothH) / 2;
+
+  const cellW = clothW / (COLS - 1);
+  const cellH = clothH / (ROWS - 1);
+
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const x = clothX0 + c * cellW;
+      const y = clothY0 + r * cellH;
+      const rndX = (Math.random() - 0.5) * 40; // ±20
+      const rndY = -35 + Math.random() * 40;    // -35 to 5
+      points.push({
+        x, y, origX: x, origY: y,
+        prevX: x, prevY: y,
+        pinned: r === 0,
+        rndOffsetX: rndX, rndOffsetY: rndY
+      });
+      origPositions.push({ x, y });
+    }
+  }
+
+  // Constraints
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const idx = r * COLS + c;
+      if (c < COLS - 1) {
+        constraints.push({ a: idx, b: idx + 1, len: cellW });
+      }
+      if (r < ROWS - 1) {
+        constraints.push({ a: idx, b: idx + COLS, len: cellH });
+      }
+    }
+  }
+}
+
+function simulateCloth() {
+  // Wind
+  windOffset += 0.01;
+  const windX = (noise(windOffset) - 0.5) * 0.3;
+  const windY = (noise(windOffset + 100) - 0.5) * 0.15;
+
+  for (const p of points) {
+    if (p.pinned && flyState === 'none') continue;
+    if (p.pinned && flyState !== 'none') {
+      // Pinned points move toward target
+      const targetY = flyTargetY + p.rndOffsetY;
+      const targetX = p.origX + p.rndOffsetX;
+      const dx = targetX - p.x, dy = targetY - p.y;
+      p.x += dx * flyRestoreForce;
+      p.y += dy * flyRestoreForce;
+      continue;
+    }
+    const vx = (p.x - p.prevX) * FRICTION + windX;
+    const vy = (p.y - p.prevY) * FRICTION + GRAVITY + windY;
+    p.prevX = p.x; p.prevY = p.y;
+    p.x += vx; p.y += vy;
+  }
+
+  // Constraints
+  for (let iter = 0; iter < ITERATIONS; iter++) {
+    for (const c of constraints) {
+      const pa = points[c.a], pb = points[c.b];
+      const dx = pb.x - pa.x, dy = pb.y - pa.y;
+      const dist = Math.sqrt(dx*dx + dy*dy) || 0.001;
+      const diff = (c.len - dist) / dist * STIFFNESS;
+      const ox = dx * diff * 0.5, oy = dy * diff * 0.5;
+      if (!pa.pinned || flyState !== 'none') { pa.x -= ox; pa.y -= oy; }
+      if (!pb.pinned || flyState !== 'none') { pb.x += ox; pb.y += oy; }
+    }
+  }
+}
+
+// ─── Gesture → Cloth Interaction ───
+function applyGestures() {
+  // Gather active grab points
+  const grabs = [];
+
+  // MediaPipe hands
+  for (const hp of handPositions) {
+    if (hp.pinching) {
+      grabs.push({ x: hp.x, y: hp.y, vy: hp.vy });
+    }
+  }
+
+  // Mouse fallback
+  if (mouseDown) {
+    grabs.push({ x: mouseX, y: mouseY, vy: mouseVY });
+  }
+
+  if (grabs.length > 0) {
+    flyState = 'none';
+    for (const g of grabs) {
+      for (const p of points) {
+        if (p.pinned) continue;
+        const dx = g.x - p.x, dy = g.y - p.y;
+        const dist = Math.sqrt(dx*dx + dy*dy);
+        if (dist < GRAB_RADIUS) {
+          const force = 1 - dist / GRAB_RADIUS;
+          p.x += dx * force * 0.3;
+          p.y += dy * force * 0.3;
+        }
+      }
+    }
+    // Track last grab velocity for swing
+    const lastGrab = grabs[grabs.length - 1];
+    window._lastGrabVY = lastGrab.vy;
+  } else if (flyState === 'none' && window._lastGrabVY !== undefined) {
+    // Just released — determine fly direction
+    const vy = window._lastGrabVY;
+    if (vy < FLY_UP_VY) {
+      flyState = 'flyup';
+      flyTargetY = FLY_TARGET_Y_OFFSET + (Math.random() - 0.5) * 30;
+      flyRestoreForce = FLY_RESTORE;
+    } else if (vy > FALL_DOWN_VY) {
+      flyState = 'falldown';
+      flyTargetY = 0;
+      flyRestoreForce = FALL_RESTORE;
+    }
+    window._lastGrabVY = undefined;
+  }
+
+  // Fly state restore for non-pinned points too
+  if (flyState !== 'none') {
+    let settled = true;
+    for (const p of points) {
+      if (p.pinned) continue;
+      if (flyState === 'flyup') {
+        const targetY = clothY0 - clothH * 0.3 + p.rndOffsetY;
+        const targetX = p.origX + p.rndOffsetX;
+        const dx = targetX - p.x, dy = targetY - p.y;
+        if (Math.abs(dy) > 2) settled = false;
+        p.x += dx * flyRestoreForce * 2;
+        p.y += dy * flyRestoreForce * 2;
+      } else {
+        const dx = p.origX - p.x, dy = p.origY - p.y;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) settled = false;
+        p.x += dx * flyRestoreForce * 2;
+        p.y += dy * flyRestoreForce * 2;
+      }
+    }
+    // Check pinned points settled
+    if (flyState === 'flyup') {
+      for (const p of points) {
+        if (!p.pinned) continue;
+        const targetY = flyTargetY + p.rndOffsetY;
+        if (Math.abs(p.y - targetY) > 3) settled = false;
+      }
+    }
+    if (settled && flyState === 'falldown') {
+      // Check all near original
+      let allNear = true;
+      for (let i = 0; i < points.length; i++) {
+        const op = origPositions[i];
+        if (Math.abs(points[i].x - op.x) > 3 || Math.abs(points[i].y - op.y) > 3) {
+          allNear = false; break;
+        }
+      }
+      if (allNear) {
+        flyState = 'none';
+        for (let i = 0; i < points.length; i++) {
+          points[i].x = origPositions[i].x;
+          points[i].y = origPositions[i].y;
+          points[i].prevX = points[i].x;
+          points[i].prevY = points[i].y;
+        }
+      }
+    }
+  }
+}
+
+// ─── Noise (simple) ───
+const _noiseTable = new Float32Array(1024);
+for (let i = 0; i < 1024; i++) _noiseTable[i] = Math.random();
+function noise(x) {
+  const i = Math.floor(x * 100) & 1023;
+  const f = (x * 100) - Math.floor(x * 100);
+  const a = _noiseTable[i], b = _noiseTable[(i+1) & 1023];
+  return a + (b - a) * f;
+}
+
+// ─── Rendering ───
+function drawCameraLayer() {
+  if (!cameraVideo || cameraVideo.readyState < 2) {
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, 0, W, H);
+    return;
+  }
+  // Cover fit
+  const vw = cameraVideo.videoWidth, vh = cameraVideo.videoHeight;
+  const scale = Math.max(W / vw, H / vh) * zoomLevel;
+  const dw = vw * scale, dh = vh * scale;
+  const dx = (W - dw) / 2, dy = (H - dh) / 2;
+  ctx.save();
+  if (facingMode === 'user') {
+    ctx.translate(W, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(cameraVideo, W - dx - dw, dy, dw, dh);
+  } else {
+    ctx.drawImage(cameraVideo, dx, dy, dw, dh);
+  }
+  ctx.restore();
+}
+
+function drawMediaLayer() {
+  if (!uploadedMedia) {
+    // Placeholder
+    ctx.fillStyle = '#1a1a1a';
+    ctx.fillRect(clothX0, clothY0, clothW, clothH);
+    ctx.fillStyle = 'rgba(255,255,255,0.2)';
+    ctx.font = '16px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Upload an image or video to reveal', W/2, H/2);
+    return;
+  }
+  const el = uploadedMedia.element;
+  if (uploadedMedia.type === 'video' && el.readyState < 2) return;
+  // Draw media at curtain's resting area
+  const ew = el.videoWidth || el.naturalWidth;
+  const eh = el.videoHeight || el.naturalHeight;
+  if (!ew || !eh) return;
+  const scale = Math.min(clothW / ew, clothH / eh);
+  const dw = ew * scale, dh = eh * scale;
+  const dx = clothX0 + (clothW - dw) / 2;
+  const dy = clothY0 + (clothH - dh) / 2;
+  ctx.drawImage(el, dx, dy, dw, dh);
+}
+
+function drawCurtainLayer() {
+  ctx.save();
+  // Build clip path from cloth perimeter
+  ctx.beginPath();
+  // Top edge left to right
+  for (let c = 0; c < COLS; c++) {
+    const p = points[c];
+    if (c === 0) ctx.moveTo(p.x, p.y);
+    else ctx.lineTo(p.x, p.y);
+  }
+  // Right edge top to bottom
+  for (let r = 1; r < ROWS; r++) {
+    const p = points[r * COLS + COLS - 1];
+    ctx.lineTo(p.x, p.y);
+  }
+  // Bottom edge right to left
+  for (let c = COLS - 2; c >= 0; c--) {
+    const p = points[(ROWS-1) * COLS + c];
+    ctx.lineTo(p.x, p.y);
+  }
+  // Left edge bottom to top
+  for (let r = ROWS - 2; r >= 1; r--) {
+    const p = points[r * COLS];
+    ctx.lineTo(p.x, p.y);
+  }
+  ctx.closePath();
+  ctx.clip();
+
+  // Redraw camera inside clip
+  drawCameraLayer();
+
+  // Fold shadows and highlights per quad
+  for (let r = 0; r < ROWS - 1; r++) {
+    for (let c = 0; c < COLS - 1; c++) {
+      const i0 = r * COLS + c;
+      const i1 = i0 + 1;
+      const i2 = i0 + COLS;
+      const i3 = i2 + 1;
+      const p0 = points[i0], p1 = points[i1], p2 = points[i2], p3 = points[i3];
+      const o0 = origPositions[i0], o1 = origPositions[i1], o2 = origPositions[i2], o3 = origPositions[i3];
+
+      // Current quad area
+      const curArea = triArea(p0, p1, p2) + triArea(p1, p3, p2);
+      // Original area
+      const origArea = triArea(o0, o1, o2) + triArea(o1, o3, o2);
+      const ratio = origArea > 0 ? curArea / origArea : 1;
+
+      if (ratio < 0.85) {
+        // Compressed — fold shadow
+        const alpha = Math.min(120, (0.85 - ratio) * 600);
+        ctx.fillStyle = `rgba(0,0,0,${alpha/255})`;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.lineTo(p3.x, p3.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.closePath();
+        ctx.fill();
+      } else if (ratio > 1.15) {
+        // Stretched — highlight
+        const alpha = Math.min(60, (ratio - 1.15) * 300);
+        ctx.fillStyle = `rgba(255,255,255,${alpha/255})`;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.lineTo(p3.x, p3.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+  }
+
+  ctx.restore();
+
+  // Edge strokes (outside clip)
+  // Inner stroke
+  ctx.save();
+  ctx.beginPath();
+  for (let c = 0; c < COLS; c++) {
+    const p = points[c];
+    if (c === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+  }
+  for (let r = 1; r < ROWS; r++) ctx.lineTo(points[r*COLS+COLS-1].x, points[r*COLS+COLS-1].y);
+  for (let c = COLS-2; c >= 0; c--) ctx.lineTo(points[(ROWS-1)*COLS+c].x, points[(ROWS-1)*COLS+c].y);
+  for (let r = ROWS-2; r >= 1; r--) ctx.lineTo(points[r*COLS].x, points[r*COLS].y);
+  ctx.closePath();
+  ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  // Outer glossy stroke
+  ctx.shadowColor = 'rgba(255,255,255,0.7)';
+  ctx.shadowBlur = 12;
+  ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+function triArea(a, b, c) {
+  return Math.abs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)) * 0.5;
+}
+
+// ─── Main Loop ───
+function loop() {
+  if (!started) return;
+  simulateCloth();
+  applyGestures();
+
+  ctx.clearRect(0, 0, W, H);
+
+  // Layer 1: Camera (background)
+  drawCameraLayer();
+
+  // Layer 2: Media (hidden behind curtain)
+  drawMediaLayer();
+
+  // Layer 3: Curtain (camera clip — optical camouflage)
+  drawCurtainLayer();
+
+  // Status
+  const pinchInfo = handPositions.filter(h => h.pinching).length;
+  const status = [];
+  if (handsModule) status.push('Hands: ' + handPositions.length);
+  if (pinchInfo) status.push('Pinching: ' + pinchInfo);
+  if (flyState !== 'none') status.push('State: ' + flyState);
+  statusText.textContent = status.join(' | ');
+
+  requestAnimationFrame(loop);
+}
+
+})();
+</script>
+</body>
+</html>
